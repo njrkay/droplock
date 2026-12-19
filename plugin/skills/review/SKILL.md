@@ -23,7 +23,7 @@ and never edit a migration unless the user asks for the fix.
 This skill's own tools are Read, Glob and Grep. Every command mentioned below (`git`,
 `manage.py sqlmigrate`, `alembic upgrade --sql`, a tool's status command) needs a shell: before
 running one, tell the user what it is and why, and run it only once they agree. Say so
-explicitly when a command loads the project's code (`manage.py`, Alembic's `env.py`) or connects
+explicitly when a command loads the project's code (`manage.py`, Alembic's environment script) or connects
 to a database. If the user declines, or there is no shell, work from the files alone and say
 what that leaves open.
 
@@ -62,7 +62,7 @@ or `migrations/versions/` (Alembic), `prisma/migrations/*/migration.sql`, `db/mi
 
 For Django `AlterField` and Alembic `alter_column`, the exact SQL tells more:
 `python manage.py sqlmigrate <app> <migration>` or `alembic upgrade <from>:<to> --sql`. Both
-need a shell and load the project's settings or `env.py` (Alembic's `--sql` mode needs no
+need a shell and load the project's code (Alembic's `--sql` mode needs no
 database connection), so ask first as above. Review that SQL too. Without it, rate the operation
 from the framework rules and say the SQL was not checked.
 
@@ -80,8 +80,8 @@ For every statement or framework call, apply the rules in
 
 - the target database: PostgreSQL unless the files or the project's configuration show MySQL
   (backticks, `ENGINE=`, `MODIFY COLUMN`, a `mysql` adapter or engine) or SQLite
-  (`AUTOINCREMENT`, `PRAGMA`, a `sqlite` adapter or engine); the configuration is in
-  `config/database.yml`, Django's `DATABASES` setting, `schema.prisma` or `alembic.ini`;
+  (`AUTOINCREMENT`, `PRAGMA`, a `sqlite` adapter or engine); the database is named in
+  `config/database.yml`, Django's `DATABASES`, `schema.prisma` or `alembic.ini`;
 - whether the file runs inside a transaction (see the transaction table in the rules, including
   the tools that run a multi-statement file as one transaction);
 - tables created earlier in the same migration: they are empty, so lock and rewrite rules do

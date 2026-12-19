@@ -37,10 +37,9 @@ From the directory in Claude: **Customize → Plugins**, search for *Droplock*.
 ## Limits
 
 These are instructions for Claude, not a lock: they guide what Claude runs, but do not stop a
-migrate command you run yourself. The rules do not know table sizes. A stricter edition, with a
-standard-library analyzer and a `PreToolUse` hook that refuses migrate commands until the exact
-files are reviewed, is in the root of the repository for local installation
-(`claude --plugin-dir`).
+migrate command you run yourself. The rules do not know table sizes. A stricter edition, with an
+analyzer and a gate that refuses migrate commands until the exact files are reviewed, is kept
+in the root of the GitHub repository for local use.
 
 ## What the plugin reads, runs, writes, and sends
 
