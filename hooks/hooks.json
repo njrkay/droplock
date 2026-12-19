@@ -1,0 +1,17 @@
+{
+  "description": "Droplock migrate gate: lets database migration commands run only while the migration files are exactly as /droplock:review last reviewed them (after a BLOCK verdict, the user must also accept the data loss with the plugin's approval skill). Commands that drop, reset or roll back a database are left to the user. Turn off with the plugin's migrate_gate option.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/droplock-gate.sh\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
