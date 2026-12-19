@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Droplock">
+  <rect x="0" y="0" width="128" height="128" rx="26" fill="#0f172a"/>
+  <ellipse cx="58" cy="34" rx="30" ry="10" fill="none" stroke="#e2e8f0" stroke-width="6"/>
+  <path d="M28 34 V88 C28 94 41 99 58 99 C64 99 69 98.5 73 97.5 M88 34 V64" fill="none" stroke="#e2e8f0" stroke-width="6" stroke-linecap="round"/>
+  <path d="M28 61 C28 67 41 72 58 72 C65 72 71 71 76 70" fill="none" stroke="#e2e8f0" stroke-width="6" stroke-linecap="round"/>
+  <rect x="80" y="80" width="30" height="24" rx="5" fill="#34d399"/>
+  <path d="M86 80 V74 C86 66 104 66 104 74 V80" fill="none" stroke="#34d399" stroke-width="6"/>
+</svg>

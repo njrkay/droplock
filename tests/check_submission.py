@@ -16,6 +16,8 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if len(sys.argv) > 1:   # check another plugin folder, such as the Markdown-only edition in plugin/
+    ROOT = os.path.abspath(sys.argv[1])
 TEXT_EXT = {".md", ".json", ".py", ".sh", ".yaml", ".yml", ".txt", ".toml", ".cfg", ".ini", ".hcl", ".tf",
             ".svg", ".gitignore", ".csv", ".html", ".css", ".js", ".ts", ""}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -43,7 +45,8 @@ warnings: list[str] = []
 
 def walk():
     for dirpath, dirnames, filenames in os.walk(ROOT):
-        dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", "results")]
+        dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", "results")
+                       and not (dirpath == ROOT and d == "plugin" and not sys.argv[1:])]
         for f in filenames:
             yield os.path.join(dirpath, f)
 

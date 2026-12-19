@@ -1,0 +1,18 @@
+{
+  "name": "droplock",
+  "displayName": "Droplock",
+  "version": "0.1.0",
+  "description": "Reviews database migrations before they run: what destroys data, what locks or rewrites a busy table, what fails on a table that already has rows, and what breaks running code, ranked by severity with the safe pattern for each. Covers plain SQL (Flyway, golang-migrate, goose, dbmate, Prisma, Liquibase) on PostgreSQL and MySQL, plus Alembic, Django and Rails, with each tool's transaction rules. Asks before running migrations that destroy data. Instructions only; nothing runs and nothing leaves your machine.",
+  "author": {
+    "name": "Karthik Renganathan",
+    "url": "https://github.com/njrkay"
+  },
+  "homepage": "https://github.com/njrkay/droplock",
+  "repository": "https://github.com/njrkay/droplock",
+  "documentationUrl": "https://github.com/njrkay/droplock/blob/main/plugin/README.md",
+  "supportUrl": "https://github.com/njrkay/droplock/issues",
+  "privacyPolicyUrl": "https://github.com/njrkay/droplock/blob/main/PRIVACY.md",
+  "termsOfServiceUrl": "https://github.com/njrkay/droplock/blob/main/LICENSE",
+  "license": "MIT",
+  "keywords": ["database", "migrations", "postgresql", "mysql", "sql", "alembic", "django", "rails", "flyway", "prisma", "zero-downtime", "schema"]
+}

@@ -43,3 +43,5 @@ jobs:
           python-version: "3.13"
       - name: Directory pre-submission rules
         run: python3 tests/check_submission.py
+      - name: Directory pre-submission rules (Markdown-only edition in plugin/)
+        run: python3 tests/check_submission.py plugin

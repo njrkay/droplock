@@ -19,6 +19,17 @@ migration files have been reviewed.
 python3 skills/review/scripts/analyze_migration.py db/migrations/
 ```
 
+
+## Two editions
+
+This repository holds two editions of the plugin:
+
+- **`plugin/`, the Claude directory edition.** Markdown skills only, with no hooks and no scripts,
+  as the directory requires of publishers that are not Verified organizations. Install it from
+  **Customize → Plugins** in Claude. See [plugin/README.md](plugin/README.md).
+- **The repository root, the full edition** described below, with the bundled code. Install it
+  locally with `claude --plugin-dir ./droplock`.
+
 ## What it does
 
 | Component | Where it runs | What it does |
