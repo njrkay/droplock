@@ -36,7 +36,7 @@ This repository holds two editions of the plugin:
 |---|---|---|
 | `/droplock:review [files \| project-dir]` (skill) | chat, Cowork, Claude Code | Finds the pending migrations, runs the analyzer, writes a verdict-first review with the safe pattern for each finding, and records the review so the gate opens. Also triggers on its own when you share a migration or ask to run migrations. |
 | `/droplock:approve [project-dir]` (skill) | Cowork, Claude Code | Records your explicit decision to run migrations whose verdict was **BLOCK**. User-invoked only (`disable-model-invocation`): Claude cannot start it, and it makes Claude restate the data loss and wait for your words. `--revoke` closes the gate again. |
-| Migrate gate (hook, `hooks/droplock-gate.sh`) | Cowork, Claude Code | A `PreToolUse` hook on the Bash tool. Lets `alembic upgrade`, `manage.py migrate`, `rails db:migrate`, `prisma migrate deploy`/`dev`, `flyway migrate`, `liquibase update`, `migrate up`, `goose up`, `dbmate up`, `knex migrate:latest`, `sequelize db:migrate`, `typeorm migration:run`, `drizzle-kit migrate`, `diesel migration run`, `sqlx migrate run` and `atlas migrate apply` run only while every migration file in the project is exactly as reviewed (and, after BLOCK, approved). Always leaves dropping, resetting, cleaning or rolling back a database to you (`rails db:drop`/`db:reset`/`db:rollback`, `prisma migrate reset`, `manage.py flush`, `migrate <app> zero`, `alembic downgrade`, `flyway clean`, `migrate drop`/`down`, and the equivalents for the other tools). Plain bash that runs nothing but a hash tool on the migration files. |
+| Migrate gate (hook, `hooks/droplock-gate.sh`) | Cowork, Claude Code | A `PreToolUse` hook on the Bash tool. Lets `alembic upgrade`, `manage.py migrate`, `rails db:migrate`, `prisma migrate deploy`/`dev`, `flyway migrate`, `liquibase update`, `migrate up`, `goose up`, `dbmate up`, `knex migrate:latest`, `sequelize db:migrate`, `typeorm migration:run`, `drizzle-kit migrate`, `diesel migration run`, `sqlx migrate run` and `atlas migrate apply` run only while every migration file in the project is exactly as reviewed (and, after BLOCK, approved). Always leaves dropping, resetting, cleaning or rolling back a database to you (`rails db:drop`/`db:reset`/`db:setup`/`db:rollback`, `rails db:migrate VERSION=`, `prisma migrate reset`, `manage.py flush`, `manage.py migrate <app> zero` or `<app> <migration>`, `alembic downgrade`, `flyway clean` and `-cleanOnValidationError=true`, `migrate drop`/`down`/`goto`, and the equivalents for the other tools). Plain bash that runs nothing but a hash tool on the migration files. |
 | `skills/review/scripts/analyze_migration.py` | anywhere Python 3.9+ runs | The rule engine. Standard library only, no database connection, no network. Usable on its own and in CI (`--exit-code`). |
 
 Verdicts: **BLOCK** (any critical finding), **WARN** (any high), **REVIEW** (any medium), **OK**.
@@ -48,23 +48,28 @@ OK means the rules found nothing; it does not mean the migration is correct.
   `WHERE`, dropped columns, and the same in Alembic (`op.drop_table`, `op.drop_column`), Django
   (`DeleteModel`, `RemoveField`) and Rails (`drop_table`, `remove_column`, `t.remove`).
 - **Locks and rewrites (HIGH, PostgreSQL):** `CREATE INDEX` without `CONCURRENTLY`, `CONCURRENTLY`
-  inside a transaction (the migration fails), per-row defaults (`now()`, `gen_random_uuid()`),
-  serial, identity and stored generated columns, column type changes, `SET NOT NULL`, foreign
-  keys and checks without `NOT VALID`, unique and primary key constraints without `USING INDEX`,
-  `UPDATE` without `WHERE`, `REINDEX`, `VACUUM FULL`, `CLUSTER`, `LOCK TABLE`, tablespace and
-  logged/unlogged switches.
+  inside a transaction (the migration fails), per-row defaults (`gen_random_uuid()`, `random()`,
+  `clock_timestamp()`; `now()` is evaluated once and only noted), serial, identity and stored
+  generated columns, column type changes, `SET NOT NULL`, foreign keys and checks without
+  `NOT VALID`, unique and primary key constraints without `USING INDEX`, `UPDATE` without
+  `WHERE`, `REINDEX`, `VACUUM FULL`, `CLUSTER`, `LOCK TABLE`, tablespace and logged/unlogged
+  switches. Statements inside a `DO` block are reviewed too.
 - **Fails on a table with rows (HIGH):** `ADD COLUMN ... NOT NULL` without a default.
 - **Breaks running code (HIGH):** renamed tables, columns and enum values.
 - **Medium:** filtered deletes and updates, data migrations (`RunPython`, `op.bulk_insert`),
-  dropped indexes and constraints, Django `AlterField`, and a missing `lock_timeout` in a file
-  that takes heavy locks.
-- **MySQL** gets its own reading: `MODIFY`/`CHANGE COLUMN` copy the table; online index builds
-  are noted when `ALGORITHM=INPLACE, LOCK=NONE` is not pinned.
+  Django callable defaults (one value for every existing row), dropped indexes and constraints,
+  `ATTACH`/`DETACH PARTITION`, Django `AlterField`, and a missing `lock_timeout` in a file that
+  takes heavy locks.
+- **MySQL** gets its own reading: backslash escapes in strings, `MODIFY`/`CHANGE COLUMN` copy the
+  table, `DROP PARTITION` loses data, a `NOT NULL` column gets the implicit default; online index
+  builds are noted when `ALGORITHM=INPLACE, LOCK=NONE` is not pinned.
 
 Statements on a table created earlier in the same migration are not flagged (the table is
 empty). Only the up direction is reviewed. Transaction wrapping is read from each tool's
-conventions: explicit `BEGIN`, goose `NO TRANSACTION`, dbmate `transaction:false`, Flyway and
-Prisma (wrapped), Alembic `autocommit_block`, Django `atomic = False`, Rails
+conventions: explicit `BEGIN`, goose `NO TRANSACTION`, dbmate `transaction:false`, Liquibase
+`runInTransaction:false`, Flyway (a migration made only of `CONCURRENTLY` statements runs outside
+a transaction, a mixed one is refused), Prisma and golang-migrate (a file with several statements
+runs as one transaction on PostgreSQL), Alembic `autocommit_block`, Django `atomic = False`, Rails
 `disable_ddl_transaction!`.
 
 ## Install
@@ -101,7 +106,8 @@ The gate is a speed bump that makes the safe workflow the convenient one, not a 
   patterns, and compares names and hashes. Any added, removed, renamed or edited migration
   file closes the gate until the next review. `.droplock/` carries its own `.gitignore`.
 - It sees only the command string. It looks through `cd`, `sudo`, `env`, `bundle exec`, `poetry
-  run` and similar wrappers, `bash -c` strings and `&&`/`;`/`|` chains, but cannot see inside a
+  run` and similar wrappers, `bash -c` strings (also after `docker compose exec` or `kubectl
+  exec`), here-documents and pipes into a shell, and `&&`/`;`/`|` chains, but cannot see inside a
   script file, a Makefile target, a package.json script (`npm run migrate`) or an alias.
 - It does not know which migrations the database has already applied; it checks that the files
   on disk are the ones reviewed.

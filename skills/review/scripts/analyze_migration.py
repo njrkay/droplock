@@ -58,8 +58,12 @@ def finding(sev, rule, file, line, stmt, why, fix=None):
 
 
 # ---------------------------------------------------------------- SQL splitting
-def split_sql(text: str, base_line: int = 1):
-    """Yield (statement, line) for each top-level statement, ignoring comments and quoted text."""
+DOLLAR_TAG = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def split_sql(text: str, base_line: int = 1, backslash: bool = False):
+    """Yield (statement, line) for each top-level statement, ignoring comments and quoted text.
+    backslash: a backslash escapes the next character inside quotes (MySQL's default)."""
     i, n, start, line, stmt_line = 0, len(text), 0, base_line, None
     buf = []
     while i < n:
@@ -90,7 +94,7 @@ def split_sql(text: str, base_line: int = 1):
             continue
         if c in "'\"`":
             j = i + 1
-            esc = c == "'" and i > 0 and text[i - 1] in "eE"
+            esc = c != "`" and backslash or c == "'" and i > 0 and text[i - 1] in "eE"
             while j < n:
                 if text[j] == "\n":
                     line += 1
@@ -109,7 +113,7 @@ def split_sql(text: str, base_line: int = 1):
             i = j + 1
             continue
         if c == "$":
-            m = re.match(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$", text[i:])
+            m = None if backslash else DOLLAR_TAG.match(text, i)
             if m:
                 tag = m.group(0)
                 j = text.find(tag, i + len(tag))
@@ -154,8 +158,14 @@ def up_section(text: str):
 
 
 # ---------------------------------------------------------------- SQL rules
-VOLATILE = re.compile(r"\b(NOW|CURRENT_TIMESTAMP|CLOCK_TIMESTAMP|STATEMENT_TIMESTAMP|TRANSACTION_TIMESTAMP|RANDOM|"
-                      r"GEN_RANDOM_UUID|UUID_GENERATE_V[14]|UUID_GENERATE_V1MC|NEXTVAL|TIMEOFDAY)\b|\bCURRENT_TIMESTAMP\b", re.I)
+# Volatile functions: a default using one is computed per row, so adding the column rewrites the table.
+# now(), CURRENT_TIMESTAMP and the other transaction-time functions are stable, not volatile: PostgreSQL 11+
+# evaluates them once and stores the value without a rewrite (every existing row gets the migration's time).
+VOLATILE = re.compile(r"\b(CLOCK_TIMESTAMP|RANDOM|GEN_RANDOM_UUID|UUIDV[47]|UUID_GENERATE_V[14]|UUID_GENERATE_V1MC|"
+                      r"NEXTVAL|TIMEOFDAY)\b", re.I)
+STABLE_TIME = re.compile(r"\b(NOW|CURRENT_TIMESTAMP|CURRENT_DATE|LOCALTIMESTAMP|STATEMENT_TIMESTAMP|TRANSACTION_TIMESTAMP)\b", re.I)
+NON_TX = re.compile(r"^(CREATE (UNIQUE )?INDEX CONCURRENTLY|DROP INDEX CONCURRENTLY|REINDEX .*CONCURRENTLY|VACUUM|"
+                    r"ALTER TABLE .* DETACH PARTITION .* CONCURRENTLY)\b")
 IDENT = r'(?:"[^"]+"|`[^`]+`|[\w$]+)(?:\.(?:"[^"]+"|`[^`]+`|[\w$]+))?'
 
 
@@ -164,8 +174,10 @@ def ident(s: str) -> str:
     return s.strip('"`').lower()
 
 
-def strip_strings(s: str) -> str:
+def strip_strings(s: str, backslash: bool = False) -> str:
     """Blank out quoted literals so keywords inside them do not match."""
+    if backslash:
+        return re.sub(r"'(?:[^'\\]|\\.|'')*'", "''", s, flags=re.S)
     return re.sub(r"'(?:[^']|'')*'|\$([A-Za-z_]*)\$.*?\$\1\$", "''", s, flags=re.S)
 
 
@@ -174,10 +186,23 @@ def sql_rules(stmt: str, file: str, line: int, ctx: dict):
     out = []
     pg = ctx["dialect"] == "postgres"
     my = ctx["dialect"] == "mysql"
-    s = strip_strings(stmt)
+    s = strip_strings(stmt, my)
     u = re.sub(r"\s+", " ", s.upper()).strip()
     add = lambda *a, **k: out.append(finding(*a[:2], file, line, stmt, *a[2:], **k))  # noqa: E731
 
+    if pg and re.match(r"^DO\b", u):
+        # an anonymous code block runs at once: review the statements in its body
+        m = DOLLAR_TAG.search(stmt)
+        if m:
+            end = stmt.find(m.group(0), m.end())
+            inner = stmt[m.end(): end if end >= 0 else len(stmt)]
+            sub = dict(ctx, in_tx=True, default_tx=True)
+            for piece, ln in split_sql(inner):
+                piece = plpgsql_statement(piece)
+                if piece:
+                    out.extend(sql_rules(piece, file, line + ln - 1, sub))
+            ctx["locking"] = ctx["locking"] or sub["locking"]
+        return out
     if re.match(r"^(BEGIN|START TRANSACTION)\b", u):
         ctx["in_tx"] = True
         return out
@@ -187,12 +212,17 @@ def sql_rules(stmt: str, file: str, line: int, ctx: dict):
     if re.match(r"^SET (SESSION |LOCAL )?(LOCK_TIMEOUT|INNODB_LOCK_WAIT_TIMEOUT|LOCK_WAIT_TIMEOUT)\b", u):
         ctx["lock_timeout"] = True
         return out
-    m = re.match(r"^CREATE (?:UNLOGGED |TEMP(?:ORARY)? )?TABLE (?:IF NOT EXISTS )?(" + IDENT + ")", s.strip(), re.I)
+    m = re.match(r"^CREATE\s+(?:(?:GLOBAL\s+|LOCAL\s+)?(?:UNLOGGED|TEMP|TEMPORARY)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(" + IDENT + ")",
+                 s.strip(), re.I)
     if m:
         ctx["created"].add(ident(m.group(1)))
         return out
 
     if re.match(r"^DROP TABLE\b", u):
+        names = re.sub(r"^DROP TABLE (IF EXISTS )?|\s+(CASCADE|RESTRICT)$", "", s.strip(), flags=re.I)
+        tables = [ident(t.strip()) for t in names.split(",") if t.strip()]
+        if tables and all(t in ctx["created"] for t in tables):
+            return out   # a table created earlier in this same migration, such as a temporary one
         add("CRITICAL", "DROP-TABLE", "drops the table and every row in it; this cannot be undone without a backup",
             "rename the table first and drop it in a later release once nothing reads it; take a backup")
         return out
@@ -220,13 +250,17 @@ def sql_rules(stmt: str, file: str, line: int, ctx: dict):
         return out
 
     if re.match(r"^CREATE (UNIQUE )?INDEX\b", u):
-        tbl = re.search(r"\bON (?:ONLY )?(" + IDENT + ")", s, re.I)
+        tbl = re.search(r"\bON\s+(?:ONLY\s+)?(" + IDENT + ")", s, re.I)
         new_table = tbl is not None and ident(tbl.group(1)) in ctx["created"]
         if " CONCURRENTLY " in f" {u} ":
             if ctx["in_tx"] and pg:
                 add("HIGH", "CONCURRENT-INDEX-IN-TRANSACTION",
                     "CREATE INDEX CONCURRENTLY cannot run inside a transaction block; this migration will fail",
                     ctx["no_tx_hint"])
+        elif pg and not new_table and " ON ONLY " in f" {u} ":
+            add("MEDIUM", "INDEX-ON-ONLY",
+                "on a partitioned table this only creates the parent's index (quick); on a plain table it builds the index while blocking writes",
+                "for a partitioned table, CREATE INDEX CONCURRENTLY on each partition, then ALTER INDEX ... ATTACH PARTITION")
         elif pg and not new_table:
             add("HIGH", "INDEX-NOT-CONCURRENT",
                 "builds the index while blocking every write to the table (SHARE lock) until it finishes",
@@ -243,11 +277,18 @@ def sql_rules(stmt: str, file: str, line: int, ctx: dict):
         elif pg and ctx["in_tx"]:
             add("HIGH", "CONCURRENT-INDEX-IN-TRANSACTION", "DROP INDEX CONCURRENTLY cannot run inside a transaction block", ctx["no_tx_hint"])
         return out
-    if re.match(r"^REINDEX\b", u) and " CONCURRENTLY" not in u:
-        add("HIGH", "REINDEX-LOCKS", "blocks writes (and reads that use the index) until it finishes", "use REINDEX CONCURRENTLY (PostgreSQL 12+)")
+    if re.match(r"^REINDEX\b", u):
+        if " CONCURRENTLY" not in u:
+            add("HIGH", "REINDEX-LOCKS", "blocks writes (and reads that use the index) until it finishes", "use REINDEX CONCURRENTLY (PostgreSQL 12+)")
+        elif pg and ctx["in_tx"]:
+            add("HIGH", "CONCURRENT-INDEX-IN-TRANSACTION", "REINDEX CONCURRENTLY cannot run inside a transaction block; this migration will fail",
+                ctx["no_tx_hint"])
         return out
     if re.match(r"^(VACUUM (\(.*FULL.*\)|FULL)|CLUSTER)\b", u):
         add("HIGH", "TABLE-REWRITE-LOCK", "rewrites the whole table under an ACCESS EXCLUSIVE lock", "use pg_repack, or run it in a maintenance window")
+        return out
+    if pg and re.match(r"^VACUUM\b", u) and ctx["in_tx"]:
+        add("HIGH", "VACUUM-IN-TRANSACTION", "VACUUM cannot run inside a transaction block; this migration will fail", ctx["no_tx_hint"])
         return out
     if re.match(r"^LOCK (TABLE )?", u):
         add("HIGH", "EXPLICIT-LOCK", "takes an explicit table lock for the rest of the transaction")
@@ -267,6 +308,26 @@ def sql_rules(stmt: str, file: str, line: int, ctx: dict):
         out.extend(alter_table(stmt, s, u, file, line, ctx))
         return out
     return out
+
+
+PLPGSQL_PREFIX = re.compile(r"(?is)^(?:<<\w+>>|DECLARE\b.*?\bBEGIN\b|BEGIN\b|ELSE\b|LOOP\b|EXCEPTION\b|"
+                            r"(?:IF|ELSIF|ELSEIF|WHEN)\b.*?\bTHEN\b|(?:FOR|WHILE)\b.*?\bLOOP\b)\s*")
+
+
+def plpgsql_statement(piece: str) -> str:
+    """The SQL statement inside one PL/pgSQL statement of a DO block, or "" for control statements."""
+    s = piece.strip()
+    while True:
+        m = PLPGSQL_PREFIX.match(s)
+        if not m or not m.group(0):
+            break
+        s = s[m.end():]
+    m = re.match(r"(?is)^EXECUTE\s+'((?:[^']|'')*)'", s)
+    if m:
+        s = m.group(1).replace("''", "'")
+    if re.match(r"(?i)^(END|RAISE|PERFORM|RETURN|NULL|GET|COMMIT|ROLLBACK|EXIT|CONTINUE|DECLARE|[\w.]+\s*:=)\b", s):
+        return ""
+    return s
 
 
 def split_actions(body: str):
@@ -296,17 +357,34 @@ def alter_table(stmt, s, u, file, line, ctx):
         add("HIGH", "RENAME-BREAKS-CODE", "renames a table that running application code still queries",
             "create a view with the old name for the transition, or rename in a later release")
         return out
-    m = re.match(r"^ALTER TABLE (?:IF EXISTS )?(?:ONLY )?(" + IDENT + r")\s+(.*)$", s.strip(), re.I | re.S)
+    m = re.match(r"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(" + IDENT + r")\s+(.*)$", s.strip(), re.I | re.S)
     if not m:
         return out
     table = ident(m.group(1))
     new_table = table in ctx["created"]
     for act in split_actions(m.group(2)):
         a = re.sub(r"\s+", " ", act.upper()).strip()
-        if a.startswith("DROP COLUMN") or (a.startswith("DROP ") and not re.match(r"DROP (CONSTRAINT|INDEX|KEY|PRIMARY|FOREIGN|CHECK|DEFAULT|NOT NULL)", a)):
+        if re.match(r"(DROP|TRUNCATE) PARTITION\b", a):
+            add("CRITICAL", "DROP-PARTITION", "drops or empties partitions and every row in them",
+                "detach or exchange the partition and keep it until the data is confirmed unneeded; take a backup")
+        elif re.match(r"DETACH PARTITION\b", a):
+            if " CONCURRENTLY" in a:
+                if pg and ctx["in_tx"]:
+                    add("HIGH", "CONCURRENT-INDEX-IN-TRANSACTION", "DETACH PARTITION ... CONCURRENTLY cannot run inside a transaction block",
+                        ctx["no_tx_hint"])
+            elif pg:
+                add("MEDIUM", "DETACH-PARTITION-LOCK", "takes an ACCESS EXCLUSIVE lock on the parent table; its rows disappear from queries on the parent",
+                    "use DETACH PARTITION ... CONCURRENTLY (PostgreSQL 14+) outside a transaction")
+        elif re.match(r"ATTACH PARTITION\b", a):
+            if pg and not new_table:
+                add("MEDIUM", "ATTACH-PARTITION-SCAN",
+                    "scans the new partition (and the default partition, if any) under lock to check the partition bound",
+                    "first add a CHECK constraint matching the bound with NOT VALID and VALIDATE it, so the attach skips the scan; drop the CHECK after")
+        elif a.startswith("DROP COLUMN") or (a.startswith("DROP ") and not re.match(r"DROP (CONSTRAINT|INDEX|KEY|PRIMARY|FOREIGN|CHECK|DEFAULT|NOT NULL|IDENTITY|EXPRESSION)", a)):
             add("CRITICAL", "DROP-COLUMN", "drops a column and all of its data; running code that still reads or writes it fails",
                 "stop using the column in code first, deploy, then drop it in a later migration; back it up if the data matters")
-        elif a.startswith("RENAME COLUMN") or (a.startswith("RENAME ") and " TO " in a and not a.startswith("RENAME CONSTRAINT")) or a.startswith("CHANGE ") and my:
+        elif a.startswith("RENAME COLUMN") or (a.startswith("RENAME ") and " TO " in a and not re.match(r"RENAME (CONSTRAINT|INDEX|KEY)\b", a)) \
+                or a.startswith("CHANGE ") and my:
             if my and a.startswith("CHANGE "):
                 add("HIGH", "COLUMN-REWRITE", "CHANGE COLUMN renames or retypes the column; MySQL may copy the whole table and running code using the old name fails",
                     "add a new column, backfill, switch code, then drop the old one")
@@ -317,7 +395,10 @@ def alter_table(stmt, s, u, file, line, ctx):
             target = re.search(r"TYPE (\w+(?: VARYING)?(?:\(\s*\d+\s*\))?)", a)
             t = target.group(1) if target else ""
             if pg and (t == "TEXT" or t.startswith("VARCHAR") and "(" not in t or t == "CHARACTER VARYING"):
-                add("LOW", "TYPE-WIDENED", "changing to text or unbounded varchar is usually metadata-only in PostgreSQL, but not from every type")
+                add("LOW", "TYPE-WIDENED", "from varchar to text or unbounded varchar is metadata-only in PostgreSQL; from any other type it rewrites the table")
+            elif pg and re.match(r"(VARCHAR|CHARACTER VARYING)\(", t):
+                add("MEDIUM", "TYPE-VARCHAR-LENGTH", "lengthening a varchar is metadata-only in PostgreSQL; shortening it, or changing from another type, rewrites the table under an ACCESS EXCLUSIVE lock",
+                    "check the column's current type; to shorten it, add a CHECK (length(col) <= n) NOT VALID and validate it instead")
             else:
                 add("HIGH", "COLUMN-TYPE-CHANGE", "changing a column's type rewrites the whole table and blocks reads and writes while it runs; values that do not convert make it fail",
                     "add a new column with the new type, backfill in batches, switch code, then drop the old column")
@@ -331,9 +412,10 @@ def alter_table(stmt, s, u, file, line, ctx):
             kind = "foreign key" if "FOREIGN KEY" in a else "check constraint"
             if pg and "NOT VALID" not in a and not new_table:
                 add("HIGH", "CONSTRAINT-VALIDATION-LOCK",
-                    f"adding a {kind} checks every existing row while holding a lock that blocks writes"
-                    + (" on both tables" if kind == "foreign key" else ""),
-                    "add it with NOT VALID, then run ALTER TABLE ... VALIDATE CONSTRAINT in a separate migration")
+                    "adding a foreign key checks every existing row while blocking writes to both tables (SHARE ROW EXCLUSIVE)"
+                    if kind == "foreign key" else
+                    "adding a check constraint checks every existing row under an ACCESS EXCLUSIVE lock, blocking reads and writes",
+                    "add it with NOT VALID, then run ALTER TABLE ... VALIDATE CONSTRAINT in a separate transaction (it takes a lock that allows reads and writes)")
             ctx["locking"] = True
         elif re.match(r"ADD (CONSTRAINT \S+ )?(UNIQUE|PRIMARY KEY)", a):
             if pg and "USING INDEX" not in a and not new_table:
@@ -357,17 +439,24 @@ def add_column(stmt, a, file, line, ctx, new_table):
     add = lambda *x, **k: out.append(finding(*x[:2], file, line, stmt, *x[2:], **k))  # noqa: E731
     if new_table:
         return out
-    has_default = " DEFAULT " in f" {a} "
-    not_null = "NOT NULL" in a
+    my = ctx["dialect"] == "mysql"
+    has_default = " DEFAULT " in f" {a} " and not re.search(r"\bDEFAULT NULL\b", a)
+    not_null = re.search(r"(?<!IS )NOT NULL", a) is not None
     if re.search(r"\b(BIG|SMALL)?SERIAL\b|GENERATED (ALWAYS|BY DEFAULT) AS IDENTITY|GENERATED ALWAYS AS \(.*\) STORED", a):
         add("HIGH", "ADD-COLUMN-REWRITE", "a serial, identity or stored generated column fills every existing row, rewriting the table under an exclusive lock",
             "add a plain nullable column, backfill in batches, then add the default or constraint")
     elif has_default and VOLATILE.search(a):
         add("HIGH", "ADD-COLUMN-VOLATILE-DEFAULT", "a default that is computed per row (now(), random(), a UUID) rewrites the whole table under an exclusive lock",
             "add the column without a default (or with a constant), backfill in batches, then set the default")
+    elif not_null and not has_default and my:
+        add("LOW", "ADD-NOT-NULL-IMPLICIT-DEFAULT", "MySQL fills existing rows with the type's implicit default (0, '', a zero date)",
+            "give the column an explicit default if those values would be wrong")
     elif not_null and not has_default:
         add("HIGH", "ADD-NOT-NULL-NO-DEFAULT", "adding a NOT NULL column without a default fails on any table that already has rows",
             "add it nullable (or with a constant default), backfill, then add NOT NULL")
+    elif has_default and pg and STABLE_TIME.search(a):
+        add("LOW", "ADD-COLUMN-DEFAULT", "now()/CURRENT_TIMESTAMP is evaluated once: metadata-only on PostgreSQL 11 and later, and every existing row "
+            "gets the migration's timestamp; older versions rewrite the table")
     elif has_default and pg:
         add("LOW", "ADD-COLUMN-DEFAULT", "a constant default is metadata-only on PostgreSQL 11 and later; older versions rewrite the table")
     if re.search(r"\bREFERENCES\b", a) and pg:
@@ -433,6 +522,19 @@ def alembic_rules(text, file, ctx):
         return out
     autocommit = "autocommit_block" in body
     created = {s.lower() for s in re.findall(r"op\.create_table\(\s*['\"]([\w.]+)['\"]", body)}
+    # the spans of `with ...autocommit_block():` bodies, where statements run outside the transaction
+    ac_spans = []
+    for m in re.finditer(r"^([ \t]*)with\b[^\n]*autocommit_block\(\)[^\n]*:[ \t]*$", body, re.M):
+        indent = len(m.group(1).expandtabs())
+        end = len(body)
+        for nl in re.finditer(r"^([ \t]*)\S", body[m.end():], re.M):
+            if len(nl.group(1).expandtabs()) <= indent:
+                end = m.end() + nl.start()
+                break
+        ac_spans.append((m.end(), end))
+
+    def in_autocommit(pos):
+        return any(a <= pos < b for a, b in ac_spans)
 
     def add(sev, rule, pos, call, why, fix=None):
         out.append(finding(sev, rule, file, line_of(text, off + pos), call, why, fix))
@@ -462,7 +564,7 @@ def alembic_rules(text, file, ctx):
         if re.search(r"nullable\s*=\s*False", call) and not re.search(r"server_default\s*=", call):
             add("HIGH", "ADD-NOT-NULL-NO-DEFAULT", pos, call, "a NOT NULL column without server_default fails on a table that already has rows",
                 "add it nullable or with server_default, backfill, then make it NOT NULL")
-        elif re.search(r"server_default\s*=\s*sa\.(func|text)\.?\w*\(?\s*['\"]?\s*(now|gen_random_uuid|uuid_generate|random|clock_timestamp)", call, re.I):
+        elif re.search(r"server_default\s*=\s*sa\.(func|text)\.?\w*\(?\s*['\"]?\s*(gen_random_uuid|uuid_generate|uuidv[47]|random|clock_timestamp|nextval)", call, re.I):
             add("HIGH", "ADD-COLUMN-VOLATILE-DEFAULT", pos, call, "a per-row default (now(), random(), a UUID) rewrites the whole table")
     for pos, call in call_spans(body, r"op\.create_index"):
         tbl = re.search(r"op\.create_index\(\s*[^,]+,\s*['\"]([\w.]+)['\"]", call)
@@ -489,7 +591,9 @@ def alembic_rules(text, file, ctx):
             add("HIGH", rule, pos, call, why, "use op.execute with NOT VALID / USING INDEX and validate in a separate step")
     for pos, call in call_spans(body, r"op\.execute"):
         sql = " ".join(string_literals(call))
+        ctx["in_tx"] = not in_autocommit(pos)
         out.extend(run_sql(sql, file, line_of(text, off + pos), ctx, created))
+    ctx["in_tx"] = True
     for pos, call in call_spans(body, r"op\.(bulk_insert|get_bind)"):
         add("MEDIUM", "DATA-MIGRATION", pos, call, "changes data inside the schema migration; large data changes hold locks for the whole transaction",
             "run large backfills in batches in a separate step")
@@ -505,6 +609,8 @@ def django_rules(text, file, ctx):
 
     created = set(re.findall(r"migrations\.CreateModel\(\s*name\s*=\s*['\"](\w+)['\"]", text))
     created_l = {c.lower() for c in created}
+    ctx["in_tx"] = ctx["default_tx"] = not non_atomic and ctx["dialect"] in ("postgres", "sqlite")
+    ctx["no_tx_hint"] = "set atomic = False on the Migration class"
 
     def model_of(call):
         m = re.search(r"model_name\s*=\s*['\"](\w+)['\"]", call)
@@ -519,17 +625,24 @@ def django_rules(text, file, ctx):
         add("HIGH", "RENAME-BREAKS-CODE", pos, call, "renames a column or table that running instances still use until they are redeployed",
             "use db_column / db_table to keep the database name, or add-copy-switch-drop across releases")
     for pos, call in call_spans(text, r"migrations\.AlterField"):
-        add("MEDIUM", "ALTER-FIELD", pos, call, "may change the column type, nullability or length, which can rewrite or scan the table under a lock",
+        add("MEDIUM", "ALTER-FIELD", pos, call, "may change the column type, nullability or length, which can rewrite or scan the table under a lock"
+            + ("; a changed db_column renames the column, which breaks running code" if "db_column" in call else ""),
             "check the SQL with `manage.py sqlmigrate <app> <migration>` and review it with Droplock")
     for pos, call in call_spans(text, r"migrations\.AddField"):
         if model_of(call) in created_l:
             continue
+        if re.search(r"ManyToManyField\b", call):
+            continue   # a join table, not a column
         if "null=True" not in call.replace(" ", "") and "default=" not in call and "db_default=" not in call:
             add("HIGH", "ADD-NOT-NULL-NO-DEFAULT", pos, call, "a non-null field without a default fails on a table that already has rows")
+        if re.search(r"(?<!\w)default\s*=\s*(?:[A-Za-z_]\w*\.)*(now|today|utcnow|uuid[147]|random\w*|token_\w+|gen_\w+|generate_?\w*|make_\w+|new_\w+)\s*[,)]", call):
+            add("MEDIUM", "DEFAULT-EVALUATED-ONCE", pos, call,
+                "Django calls a callable default once and writes that one value into every existing row (the same UUID or timestamp everywhere; with unique=True the migration fails)",
+                "add the field nullable, backfill each row in a RunPython step, then make it non-null")
         if re.search(r"(models\.ForeignKey|models\.OneToOneField)", call):
             add("HIGH", "CONSTRAINT-VALIDATION-LOCK", pos, call, "adds a foreign key and an index, locking both tables against writes",
                 "add the field with db_constraint=False and db_index=False, then add the index concurrently and the constraint NOT VALID")
-        if "unique=True" in call.replace(" ", ""):
+        if "unique=True" in call.replace(" ", "") and not re.search(r"ManyToManyField\b", call):
             add("HIGH", "CONSTRAINT-BUILDS-INDEX", pos, call, "a unique field builds an index while blocking writes")
     for pos, call in call_spans(text, r"migrations\.(AddIndex|AlterIndexTogether)"):
         if model_of(call) in created_l:
@@ -566,6 +679,8 @@ def rails_rules(text, file, ctx):
     body = text[m.start():body_end]
     off = m.start()
     no_tx = "disable_ddl_transaction!" in text
+    ctx["in_tx"] = ctx["default_tx"] = not no_tx and ctx["dialect"] in ("postgres", "sqlite")
+    ctx["no_tx_hint"] = "add `disable_ddl_transaction!` to the migration class"
     created = set(re.findall(r"create_table\s*\(?\s*[:'\"](\w+)", body))
 
     def add(sev, rule, pos, stmt, why, fix=None):
@@ -594,8 +709,9 @@ def rails_rules(text, file, ctx):
         elif verb == "add_column" and not on_new:
             if re.search(r"null:\s*false", args) and "default:" not in args:
                 add("HIGH", "ADD-NOT-NULL-NO-DEFAULT", pos, stmt, "a NOT NULL column without a default fails on a table that already has rows")
-            elif re.search(r"default:\s*->", args):
-                add("HIGH", "ADD-COLUMN-VOLATILE-DEFAULT", pos, stmt, "a computed default rewrites the whole table")
+            elif re.search(r"default:\s*->", args) and VOLATILE.search(args):
+                add("HIGH", "ADD-COLUMN-VOLATILE-DEFAULT", pos, stmt, "a default computed per row (random(), a UUID) rewrites the whole table",
+                    "add the column without a default, backfill in batches, then set the default")
         elif verb in ("add_index",) and not on_new:
             if "algorithm: :concurrently" not in args:
                 add("HIGH", "INDEX-NOT-CONCURRENT", pos, stmt, "builds the index while blocking writes to the table",
@@ -623,6 +739,18 @@ def rails_rules(text, file, ctx):
                 term = re.search(r"^\s*" + hd.group(1) + r"\s*$", rest, re.M)
                 sql = rest[: term.start()] if term else rest
             out.extend(run_sql(sql, file, line_of(text, off + pos), ctx, set(created)))
+    # index builds inside `change_table` blocks (not create_table, whose table is new)
+    for blk in re.finditer(r"^([ \t]*)change_table\b[^\n]*\bdo\b[^\n]*$", body, re.M):
+        indent = len(blk.group(1).expandtabs())
+        end = re.search(r"^[ \t]{0,%d}end\b" % indent, body[blk.end():], re.M)
+        inner = body[blk.end(): blk.end() + end.start()] if end else body[blk.end():]
+        for tm in re.finditer(r"^[ \t]*t\.(index|references|belongs_to)\b(.*)$", inner, re.M):
+            targs = tm.group(2)
+            if tm.group(1) == "index" and "algorithm: :concurrently" not in targs or \
+                    tm.group(1) != "index" and "index: false" not in targs and "algorithm: :concurrently" not in targs:
+                add("HIGH", "INDEX-NOT-CONCURRENT", blk.end() + tm.start(), tm.group(0).strip(),
+                    "builds an index while blocking writes to the table",
+                    "use add_index ... algorithm: :concurrently with disable_ddl_transaction!")
     for mm in re.finditer(r"^\s*t\.(remove|rename|change|remove_references|remove_index|remove_timestamps)\b(.*)$", body, re.M):
         verb = mm.group(1)
         sev, rule, why = {
@@ -673,10 +801,22 @@ def kind_of(path: str, text: str) -> str:
     return ""
 
 
+FLYWAY_FILE = re.compile(r"(^|/)V\d+([._]\d+)*__[^/]*\.sql$", re.I)
+
+
 def is_down_file(path: str) -> bool:
     b = os.path.basename(path).lower()
-    return b.endswith(".down.sql") or b.startswith("u") and re.match(r"^u\d+(\.\d+)*__", b) is not None \
+    return b.endswith(".down.sql") or b.startswith("u") and re.match(r"^u\d+([._]\d+)*__", b) is not None \
         or b.endswith("_down.sql") or b == "down.sql"
+
+
+def liquibase_changesets(text: str):
+    """For Liquibase formatted SQL: (body, first line, runs in a transaction) for each changeset."""
+    heads = list(re.finditer(r"^--\s*changeset\s+(.*)$", text, re.M | re.I))
+    for k, m in enumerate(heads):
+        end = heads[k + 1].start() if k + 1 < len(heads) else len(text)
+        no_tx = re.search(r"runInTransaction\s*:\s*false", m.group(1), re.I) is not None
+        yield text[m.end():end], text.count("\n", 0, m.end()) + 1, not no_tx
 
 
 def collect(paths):
@@ -717,18 +857,36 @@ def analyze(paths, dialect="auto"):
         ctx = {"dialect": dialect, "in_tx": False, "default_tx": False, "created": set(), "locking": False,
                "lock_timeout": False, "no_tx_hint": "run it in a migration that is not wrapped in a transaction"}
         if kind == "sql":
+            pg = dialect == "postgres"
+            bs = dialect == "mysql"
             sec = up_section(text)
-            body, base, tx = (sec if sec else (text, 1, False))
+            chunks = None
             if sec:
+                body, base, tx = sec
                 ctx["in_tx"] = ctx["default_tx"] = tx
                 ctx["no_tx_hint"] = "mark the migration `-- +goose NO TRANSACTION` or `-- migrate:up transaction:false`"
-            elif "/prisma/migrations/" in "/" + shown or re.search(r"/V\d+(\.\d+)*__[^/]*\.sql$", shown, re.I):
-                # Prisma and Flyway wrap each migration in a transaction on PostgreSQL
-                ctx["in_tx"] = ctx["default_tx"] = dialect == "postgres"
-                ctx["no_tx_hint"] = ("put it in its own migration; for Flyway set executeInTransaction=false in a "
-                                     ".conf file next to it")
-            for stmt, ln in split_sql(body, base):
-                findings.extend(sql_rules(stmt, shown, ln, ctx))
+            elif re.match(r"\s*--\s*liquibase\s+formatted\s+sql", text, re.I):
+                chunks = list(liquibase_changesets(text))
+                ctx["no_tx_hint"] = "put it in its own changeset with runInTransaction:false"
+            else:
+                body, base = text, 1
+                stmts = [st for st, _ in split_sql(body, base, bs)]
+                non_tx = [st for st in stmts if NON_TX.match(re.sub(r"\s+", " ", strip_strings(st, bs).upper()).strip())]
+                if pg and FLYWAY_FILE.search(shown):
+                    # Flyway runs a migration made only of statements that cannot run in a transaction
+                    # (CONCURRENTLY, VACUUM) outside one, and refuses one that mixes them with others
+                    ctx["in_tx"] = ctx["default_tx"] = len(non_tx) < len(stmts)
+                    ctx["no_tx_hint"] = ("Flyway refuses a migration that mixes this with other statements unless mixed=true; "
+                                         "put it in a migration of its own")
+                elif pg and ("/prisma/migrations/" in "/" + shown or shown.lower().endswith(".up.sql")):
+                    # Prisma and golang-migrate send the file as one batch, which PostgreSQL runs as one transaction
+                    ctx["in_tx"] = ctx["default_tx"] = len(stmts) > 1
+                    ctx["no_tx_hint"] = "put the statement alone in a migration of its own"
+            for b_text, b_line, b_tx in (chunks if chunks is not None else [(body, base, None)]):
+                if b_tx is not None:
+                    ctx["in_tx"] = ctx["default_tx"] = b_tx and pg
+                for stmt, ln in split_sql(b_text, b_line, bs):
+                    findings.extend(sql_rules(stmt, shown, ln, ctx))
         elif kind == "alembic":
             ctx["in_tx"] = True
             findings.extend(alembic_rules(text, shown, ctx))
@@ -740,7 +898,8 @@ def analyze(paths, dialect="auto"):
                 and any(x["file"] == shown and x["severity"] in ("HIGH", "CRITICAL") for x in findings):
             findings.append(finding("MEDIUM", "LOCK-TIMEOUT-MISSING", shown, 1, "(whole file)",
                                     "a statement waiting for its lock blocks every query queued behind it; without a lock timeout that can stall the application",
-                                    "start the migration with SET lock_timeout = '5s' (and retry on timeout)"))
+                                    "start the migration with SET lock_timeout = '5s' (and retry on timeout)" if dialect == "postgres" else
+                                    "start the migration with SET SESSION lock_wait_timeout = 5 (and retry on timeout)"))
     findings.sort(key=lambda x: (SEV_RANK[x["severity"]], x["file"], x["line"]))
     return {"dialect": dialect, "files_reviewed": reviewed, "files_skipped": skipped, "findings": findings}
 

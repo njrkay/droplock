@@ -110,6 +110,39 @@ expect deny 'sequelize db:migrate:undo:all'
 expect deny 'typeorm schema:drop'
 expect deny 'liquibase drop-all'
 expect deny 'atlas schema apply --auto-approve'
+expect deny 'bin/rails db:setup'
+expect deny 'rails db:migrate:reset'
+expect deny 'rails db:migrate VERSION=0'
+expect deny 'VERSION=20200101000000 bin/rails db:migrate'
+expect deny 'python manage.py migrate shop 0001_initial'
+expect deny 'flyway -cleanOnValidationError=true migrate'
+expect deny 'liquibase update-testing-rollback'
+expect deny 'migrate -path db/migrations -database x goto 3'
+expect deny 'atlas migrate down --env prod'
+
+# ---- ways of starting a migrate command that the gate must still see
+HDOP='<''<'
+expect deny 'python -m django migrate'
+expect deny 'diesel setup'
+expect deny 'sqlx database setup'
+expect deny 'env -S "alembic upgrade head"'
+expect deny 'docker compose exec web sh -c "python manage.py migrate"'
+expect deny 'kubectl exec -it api -- bash -lc "cd /app && alembic upgrade head"'
+expect deny 'echo "alembic upgrade head" | bash'
+expect deny "bash $HDOP< 'alembic upgrade head'"
+expect deny "bash -s $HDOP'EOF'
+cd app
+alembic upgrade head
+EOF"
+expect deny "ssh deploy@db $HDOP-EOF
+	rails db:drop
+	EOF"
+expect deny "al\$'e'mbic upgrade head"
+expect allow "cat > notes.md $HDOP'EOF'
+remember: alembic upgrade head
+EOF
+git status"
+expect allow 'python manage.py sqlmigrate shop 0002'
 
 # ---- reviewed: OK verdict lets the same files through
 review "$P"
@@ -119,6 +152,12 @@ expect allow 'cd sub && alembic upgrade head'
 expect allow 'alembic upgrade head' "$P/sub" 'marker found upwards'
 expect allow 'migrate -path db/migrations -database "$DATABASE_URL" up'
 expect deny  'rails db:drop' "$P" 'never even when reviewed'
+expect allow 'python manage.py migrate shop --noinput' "$P" 'one app, no target'
+expect allow 'bin/rails db:migrate:up VERSION=20261219000000' "$P" 'a single up migration'
+expect allow "bash -s $HDOP'EOF'
+alembic upgrade head
+EOF" "$P" 'reviewed, through a here-document'
+expect deny  'python manage.py migrate shop 0001_initial' "$P" 'named target even when reviewed'
 expect deny  'alembic upgrade head' "$TMP/empty" 'other project'
 
 # ---- a changed, added or removed file closes the gate again

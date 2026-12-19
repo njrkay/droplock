@@ -1,7 +1,7 @@
 {
   "name": "droplock",
   "displayName": "Droplock",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Reviews database migrations before they run: what destroys data, what locks or rewrites a busy table, what fails on a non-empty table, and what breaks running code, ranked by severity with the safe pattern for each. Covers plain SQL (Flyway, golang-migrate, goose, dbmate, Prisma, Liquibase), Alembic, Django and Rails. In Claude Code and Cowork a gate refuses migrate commands until the exact migration files have been reviewed. Bundled offline analyzer; nothing leaves your machine.",
   "author": {
     "name": "Karthik Renganathan",

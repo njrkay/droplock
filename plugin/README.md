@@ -7,8 +7,8 @@ A migration that drops a column, builds an index without `CONCURRENTLY` on a bus
 when it runs. Droplock has Claude review the migrations that are about to run and say what
 destroys data, what locks or rewrites a table, what fails on a table that already has rows, and
 what breaks the application code that is still running, with the safe pattern for each. When
-you ask Claude to run migrations, it reviews them first and waits for your go-ahead on anything
-that destroys data.
+you ask Claude to run migrations, it reviews them first, and runs nothing that destroys data until
+you have read the findings and accepted the loss in your own words.
 
 > PostgreSQL, MySQL and the migration tools named here are trademarks of their respective
 > owners. This is an independent project, not affiliated with any of them or with Anthropic.
@@ -17,11 +17,11 @@ that destroys data.
 
 | Skill | What it does |
 |---|---|
-| `/droplock:review [files \| project-dir]` | Finds the pending migrations, reviews each statement or framework call against the rule catalogue in `references/rules.md` (data loss, locks and rewrites, failures on non-empty tables, renames, each tool's transaction rules), and writes a verdict-first review: BLOCK, WARN, REVIEW or OK, with the safe pattern for each finding. |
+| `/droplock:review [files \| project-dir]` | Finds the pending migrations, reviews each statement or framework call against the rule catalogue in [`references/rules.md`](skills/review/references/rules.md) (data loss, locks and rewrites, failures on non-empty tables, renames, partitioned tables, each tool's transaction rules), and writes a verdict-first review: BLOCK, WARN, REVIEW or OK, with the safe pattern for each finding. |
 
 Covered: plain SQL for Flyway, golang-migrate, goose, dbmate, Prisma and Liquibase (PostgreSQL
-first, MySQL and SQLite noted), Alembic, Django and Rails migrations. Only the up direction is
-reviewed.
+first, with sections for MySQL and SQLite), Alembic, Django and Rails migrations. Only the up
+direction is reviewed.
 
 ## Install
 
@@ -45,9 +45,10 @@ files are reviewed, is in the root of the repository for local installation
 ## What the plugin reads, runs, writes, and sends
 
 The plugin is Markdown only: it contains no code and runs nothing itself. Claude reads the
-migration files with its file and search tools, and may suggest read-only commands
-(`git diff`, `manage.py sqlmigrate`, `alembic upgrade --sql`), asking before any that connect to
-a database. Nothing is written and nothing is sent anywhere by the plugin. See
+migration files with its file and search tools. It may suggest commands that read without
+changing anything (`git diff`, `manage.py sqlmigrate`, `alembic upgrade --sql`), and asks you
+before running any of them, saying when one loads your project's code or connects to a database.
+Nothing is written and nothing is sent anywhere by the plugin. See
 [PRIVACY.md](https://github.com/njrkay/droplock/blob/main/PRIVACY.md).
 
 ## Contact

@@ -74,7 +74,11 @@ sql_case("index on quoted schema table", 'CREATE TABLE "app"."t" (id int); CREAT
 sql_case("not null no default", "ALTER TABLE users ADD COLUMN tenant_id bigint NOT NULL;", [("ADD-NOT-NULL-NO-DEFAULT", "HIGH")])
 sql_case("not null with default ok", "ALTER TABLE users ADD COLUMN active boolean NOT NULL DEFAULT true;",
          [("ADD-COLUMN-DEFAULT", "LOW")], ["ADD-NOT-NULL-NO-DEFAULT"])
-sql_case("volatile default", "ALTER TABLE users ADD COLUMN created_at timestamptz DEFAULT now();", [("ADD-COLUMN-VOLATILE-DEFAULT", "HIGH")])
+sql_case("now() default is evaluated once", "ALTER TABLE users ADD COLUMN created_at timestamptz DEFAULT now();",
+         [("ADD-COLUMN-DEFAULT", "LOW")], ["ADD-COLUMN-VOLATILE-DEFAULT"])
+sql_case("current_timestamp default", "ALTER TABLE users ADD COLUMN c timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP;",
+         [("ADD-COLUMN-DEFAULT", "LOW")], ["ADD-COLUMN-VOLATILE-DEFAULT", "ADD-NOT-NULL-NO-DEFAULT"])
+sql_case("clock_timestamp default", "ALTER TABLE users ADD COLUMN c timestamptz DEFAULT clock_timestamp();", [("ADD-COLUMN-VOLATILE-DEFAULT", "HIGH")])
 sql_case("uuid default", "ALTER TABLE users ADD COLUMN ext_id uuid NOT NULL DEFAULT gen_random_uuid();", [("ADD-COLUMN-VOLATILE-DEFAULT", "HIGH")])
 sql_case("serial column", "ALTER TABLE users ADD COLUMN seq bigserial;", [("ADD-COLUMN-REWRITE", "HIGH")])
 sql_case("nullable add ok", "ALTER TABLE users ADD COLUMN nickname text;", absent=["ADD-NOT-NULL-NO-DEFAULT", "ADD-COLUMN-REWRITE"])
@@ -107,14 +111,50 @@ sql_case("goose no transaction", "-- +goose NO TRANSACTION\n-- +goose Up\nCREATE
          absent=["CONCURRENT-INDEX-IN-TRANSACTION"])
 sql_case("dbmate transaction false", "-- migrate:up transaction:false\nCREATE INDEX CONCURRENTLY ix ON t (a);\n-- migrate:down\nDROP INDEX ix;\n",
          absent=["CONCURRENT-INDEX-IN-TRANSACTION", "DROP-INDEX-NOT-CONCURRENT"])
-sql_case("flyway wraps in tx", "CREATE INDEX CONCURRENTLY ix ON t (a);", [("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH")],
-         fname="db/migration/V2__index.sql")
-sql_case("prisma wraps in tx", "CREATE INDEX CONCURRENTLY ix ON t (a);", [("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH")],
+sql_case("flyway runs a concurrent-only file outside a tx", "CREATE INDEX CONCURRENTLY ix ON t (a);",
+         absent=["CONCURRENT-INDEX-IN-TRANSACTION"], fname="db/migration/V2__index.sql")
+sql_case("flyway refuses a mixed file", "SET lock_timeout = '5s';\nCREATE INDEX CONCURRENTLY ix ON t (a);",
+         [("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH")], fname="db/migration/V2_1__index.sql")
+res = analyze_files({"V3__x.sql": "UPDATE t SET a = 1 WHERE b; CREATE INDEX CONCURRENTLY ix ON t (a);"}, "postgres")
+check("flyway file name without a directory", ("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH") in rules_of(res), res["findings"])
+sql_case("prisma single statement ok", "CREATE INDEX CONCURRENTLY ix ON t (a);", absent=["CONCURRENT-INDEX-IN-TRANSACTION"],
          fname="prisma/migrations/20261219_x/migration.sql")
+sql_case("prisma batch is one transaction", "CREATE INDEX CONCURRENTLY ix ON t (a);\nCREATE INDEX CONCURRENTLY iy ON t (b);",
+         [("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH")], fname="prisma/migrations/20261219_x/migration.sql")
+sql_case("golang-migrate batch is one transaction", "SET lock_timeout = '5s';\nCREATE INDEX CONCURRENTLY ix ON t (a);",
+         [("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH")], fname="db/migrations/000002_ix.up.sql")
+sql_case("liquibase changeset in tx", "--liquibase formatted sql\n--changeset a:1\nCREATE INDEX CONCURRENTLY ix ON t (a);\n",
+         [("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH")], fname="db/changelog/001.sql")
+sql_case("liquibase runInTransaction false", "--liquibase formatted sql\n--changeset a:1 runInTransaction:false\n"
+         "CREATE INDEX CONCURRENTLY ix ON t (a);\n--rollback DROP TABLE t;\n",
+         absent=["CONCURRENT-INDEX-IN-TRANSACTION", "DROP-TABLE"], fname="db/changelog/001.sql")
 res = analyze_files({"db/migrations/002_x.down.sql": "DROP TABLE t;", "db/migrations/002_x.up.sql": "CREATE TABLE t (a int);"})
 check("down files skipped", not res["findings"] and len(res["files_skipped"]) == 1, res)
 
+# ---- statement shapes that used to slip through or raise false alarms
+sql_case("alter table across lines", "ALTER TABLE\n  users\n  DROP COLUMN email;", [("DROP-COLUMN", "CRITICAL")])
+sql_case("do block runs at once", "DO $$ BEGIN\n  IF true THEN\n    ALTER TABLE users DROP COLUMN x;\n  END IF;\nEND $$;",
+         [("DROP-COLUMN", "CRITICAL")])
+sql_case("do block execute string", "DO $$ BEGIN EXECUTE 'TRUNCATE sessions'; END $$;", [("TRUNCATE", "CRITICAL")])
+sql_case("temp table dropped in the same migration", "CREATE TEMP TABLE tmp AS SELECT 1;\nDROP TABLE tmp;", absent=["DROP-TABLE"])
+sql_case("reindex concurrently in tx", "BEGIN; REINDEX INDEX CONCURRENTLY ix; COMMIT;", [("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH")])
+sql_case("vacuum in tx", "BEGIN; VACUUM t; COMMIT;", [("VACUUM-IN-TRANSACTION", "HIGH")])
+sql_case("varchar length", "ALTER TABLE t ALTER COLUMN c TYPE varchar(500);", [("TYPE-VARCHAR-LENGTH", "MEDIUM")], ["COLUMN-TYPE-CHANGE"])
+sql_case("check constraint locks reads", "ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0);", [("CONSTRAINT-VALIDATION-LOCK", "HIGH")])
+sql_case("is not null inside a check", "ALTER TABLE t ADD COLUMN a int CHECK (a IS NOT NULL OR b);", absent=["ADD-NOT-NULL-NO-DEFAULT"])
+sql_case("attach partition", "ALTER TABLE m ATTACH PARTITION m_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');",
+         [("ATTACH-PARTITION-SCAN", "MEDIUM")])
+sql_case("detach partition concurrently in tx", "BEGIN; ALTER TABLE m DETACH PARTITION m_2020 CONCURRENTLY; COMMIT;",
+         [("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH")], ["DROP-COLUMN"])
+sql_case("index on only", "CREATE INDEX ix ON ONLY m (a);", [("INDEX-ON-ONLY", "MEDIUM")], ["INDEX-NOT-CONCURRENT"])
+sql_case("odd input does not crash", "ALTER TABLE ;;; ALTER TABLE x ADD (;  )) ( 'unterminated")
+
 # ---- MySQL
+sql_case("mysql backslash escape", "INSERT INTO `t` VALUES ('it\\'s'); DROP TABLE users;", [("DROP-TABLE", "CRITICAL")], dialect="auto")
+sql_case("mysql rename index", "ALTER TABLE `t` RENAME INDEX a TO b;", absent=["RENAME-BREAKS-CODE"], dialect="auto")
+sql_case("mysql drop partition", "ALTER TABLE `t` DROP PARTITION p0;", [("DROP-PARTITION", "CRITICAL")], ["DROP-COLUMN"], dialect="auto")
+sql_case("mysql not null fills implicit default", "ALTER TABLE `t` ADD COLUMN c int NOT NULL;",
+         [("ADD-NOT-NULL-IMPLICIT-DEFAULT", "LOW")], ["ADD-NOT-NULL-NO-DEFAULT"], dialect="auto")
 sql_case("mysql modify", "ALTER TABLE `users` MODIFY COLUMN age BIGINT;", [("COLUMN-TYPE-CHANGE", "HIGH")], dialect="auto")
 sql_case("mysql index online", "ALTER TABLE `users` ADD INDEX ix (email);", absent=["INDEX-NOT-CONCURRENT"], dialect="auto")
 sql_case("mysql create index", "CREATE INDEX ix ON `users` (email);", [("INDEX-ONLINE-UNSPECIFIED", "LOW")], ["INDEX-NOT-CONCURRENT"], dialect="auto")
@@ -146,6 +186,24 @@ check("alembic index", sum(1 for f in res["findings"] if f["rule"] == "INDEX-NOT
 check("alembic concurrent in autocommit ok", ("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH") not in got, got)
 check("alembic execute sql", ("RENAME-BREAKS-CODE", "HIGH") in got, got)
 check("alembic downgrade ignored", ("DROP-TABLE", "CRITICAL") not in got, got)
+res2 = analyze_files({"alembic/versions/a2_x.py": '''from alembic import op
+import sqlalchemy as sa
+
+
+def upgrade():
+    op.add_column("users", sa.Column("at", sa.DateTime(), server_default=sa.func.now()))
+    op.execute("CREATE INDEX CONCURRENTLY ix_a ON users (a)")
+    with op.get_context().autocommit_block():
+        op.execute("CREATE INDEX CONCURRENTLY ix_b ON users (b)")
+    op.add_column("users", sa.Column("u", sa.Uuid(), server_default=sa.text("gen_random_uuid()")))
+
+
+def downgrade():
+    pass
+'''})
+conc = [f["line"] for f in res2["findings"] if f["rule"] == "CONCURRENT-INDEX-IN-TRANSACTION"]
+check("alembic execute outside autocommit block", conc == [7], res2["findings"])
+check("alembic now() default ok", sum(1 for f in res2["findings"] if f["rule"] == "ADD-COLUMN-VOLATILE-DEFAULT") == 1, res2["findings"])
 check("alembic line numbers", any(f["line"] == 6 and f["rule"] == "ADD-NOT-NULL-NO-DEFAULT" for f in res["findings"]), res["findings"])
 
 # ---- Django
@@ -170,6 +228,25 @@ check("django remove field", ("DROP-COLUMN", "CRITICAL") in got, got)
 check("django add field on existing model", sum(1 for f in res["findings"] if f["rule"] == "ADD-NOT-NULL-NO-DEFAULT") == 1, res["findings"])
 check("django add index", ("INDEX-NOT-CONCURRENT", "HIGH") in got, got)
 check("django runsql", ("TRUNCATE", "CRITICAL") in got, got)
+DJANGO2 = '''import uuid
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+    operations = [
+        migrations.AddField(model_name="order", name="tags", field=models.ManyToManyField(to="shop.Tag")),
+        migrations.AddField(model_name="order", name="key", field=models.UUIDField(default=uuid.uuid4)),
+        migrations.AddField(model_name="order", name="n", field=models.IntegerField(default=0), preserve_default=False),
+        migrations.RunSQL("CREATE INDEX CONCURRENTLY ix ON shop_order (n)"),
+    ]
+'''
+res = analyze_files({"shop/migrations/0003_x.py": DJANGO2})
+got = rules_of(res)
+check("django m2m is not a column", ("ADD-NOT-NULL-NO-DEFAULT", "HIGH") not in got, res["findings"])
+check("django callable default", sum(1 for f in res["findings"] if f["rule"] == "DEFAULT-EVALUATED-ONCE") == 1, res["findings"])
+check("django runsql concurrently in atomic migration", ("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH") in got, got)
+res = analyze_files({"shop/migrations/0004_x.py": DJANGO2.replace("    operations", "    atomic = False\n    operations")})
+check("django atomic false", ("CONCURRENT-INDEX-IN-TRANSACTION", "HIGH") not in rules_of(res), res["findings"])
 
 # ---- Rails
 RAILS = '''class AddStuff < ActiveRecord::Migration[7.1]
@@ -204,6 +281,22 @@ check("rails fk", sum(1 for f in res["findings"] if f["rule"] == "CONSTRAINT-VAL
 check("rails remove column", ("DROP-COLUMN", "CRITICAL") in got, got)
 check("rails heredoc sql", ("UPDATE-ALL-ROWS", "HIGH") in got, got)
 check("rails down ignored", ("DROP-TABLE", "CRITICAL") not in got, got)
+RAILS2 = '''class More < ActiveRecord::Migration[7.1]
+  def change
+    add_column :users, :seen_at, :datetime, default: -> { "CURRENT_TIMESTAMP" }
+    add_column :users, :token, :uuid, default: -> { "gen_random_uuid()" }
+    change_table :users do |t|
+      t.index :email
+      t.references :org, index: false
+    end
+    execute "CREATE INDEX CONCURRENTLY ix ON users (a)"
+  end
+end
+'''
+res = analyze_files({"db/migrate/20261219000001_more.rb": RAILS2})
+check("rails volatile default only", [f["line"] for f in res["findings"] if f["rule"] == "ADD-COLUMN-VOLATILE-DEFAULT"] == [4], res["findings"])
+check("rails change_table index", [f["line"] for f in res["findings"] if f["rule"] == "INDEX-NOT-CONCURRENT"] == [6], res["findings"])
+check("rails execute concurrently in transaction", any(f["rule"] == "CONCURRENT-INDEX-IN-TRANSACTION" for f in res["findings"]), res["findings"])
 
 # ---- verdicts, marker, command line
 check("verdict block", am.verdict([{"severity": "CRITICAL"}]) == "BLOCK")

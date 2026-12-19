@@ -32,13 +32,14 @@ The **pending migrations** are the ones not yet applied to the target database:
 | Situation | What to do |
 |---|---|
 | The user names files | Review those. |
-| A git repository | Migration files added or changed on this branch: `git status --porcelain` and `git diff --name-only $(git merge-base HEAD origin/main) -- <migration dirs>` (use the default branch's name). |
+| A git repository | Migration files added or changed on this branch: `git status --porcelain` and `git diff --name-only $(git merge-base HEAD origin/main) -- <migration dirs>` (use the default branch's name). These need a shell: ask the user before running them. |
 | The user wants to know what the database still needs | The tool's status command (`alembic current` and `alembic heads`, `manage.py showmigrations --plan`, `rails db:migrate:status`, `prisma migrate status`, `flyway info`). These connect to the database: ask first. |
 | Nothing else works | Review every migration file and say that already-applied ones are included. |
 
 For Django `AlterField` and Alembic `alter_column` findings, the exact SQL tells more:
 `python manage.py sqlmigrate <app> <migration>` or `alembic upgrade <from>:<to> --sql` (offline,
-no database needed). Save the output to a temporary `.sql` file and review that too.
+no database needed, but they load the project's settings or `env.py`: ask the user first, as for
+the `git` commands). Save the output to a temporary `.sql` file and review that too.
 
 ## 2. Run the analyzer and record the review
 
@@ -86,7 +87,7 @@ does not know table sizes: a HIGH finding on a table with ten rows is harmless.
   `remove_column`, `DeleteModel`, `drop_table`).
 - **Locks, rewrites and failures (HIGH):** `CREATE INDEX` without `CONCURRENTLY` (or
   `CONCURRENTLY` inside a transaction, which fails), `ADD COLUMN ... NOT NULL` without a default,
-  per-row defaults (`now()`, UUIDs), serial or identity columns, column type changes,
+  per-row defaults (`random()`, UUIDs; `now()` is evaluated once), serial or identity columns, column type changes,
   `SET NOT NULL`, foreign keys and checks without `NOT VALID`, unique or primary key constraints
   without `USING INDEX`, `UPDATE` without `WHERE`, `VACUUM FULL`, `CLUSTER`, `LOCK TABLE`.
 - **Breaks running code (HIGH):** renamed tables, columns and enum values.

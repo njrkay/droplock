@@ -29,7 +29,7 @@ NL='
 '
 BACKSLASH='\'
 DQ_CLASS='["\\]'
-QUOTE_CLASS='["'"'"'\\]'
+QUOTE_CLASS='["'"'"'\\$]'
 HD='<''<'
 MAX_LEN=65536
 ENABLED="${CLAUDE_PLUGIN_OPTION_MIGRATE_GATE:-${CLAUDE_PLUGIN_OPTION_migrate_gate:-true}}"
@@ -93,7 +93,7 @@ json_string() {
 }
 
 dequote() {
-  # R = $1 with every quote and backslash removed
+  # R = $1 with every quote, backslash and dollar sign removed (a quick pre-filter only)
   local s="$1" pre win acc i=0 n=${#1}
   local -a parts
   R=""; parts=()
@@ -115,12 +115,14 @@ dequote() {
 # ---------------------------------------------------------------- splitting a command line
 tokenize() {
   # Split $1 into shell words without expanding anything: TOKENS=(...). Quotes and backslash
-  # escapes are removed. Command separators (; & | ( ) newline backtick and the opener of a
-  # command substitution) become the token @SEP@; a redirection operator becomes @REDIR@ and the
-  # word after it is its target. Comments and here-document bodies are skipped.
+  # escapes are removed. Command separators (; & || ( ) newline backtick and the opener of a
+  # command substitution) become the token @SEP@, a pipe becomes @PIPE@; a redirection operator
+  # becomes @REDIR@ and the word after it is its target. A here-string operator becomes @HSTR@
+  # followed by its word; a here-document operator becomes @HDOC@, and the document's text goes
+  # to HDBODIES (in order) so that a shell reading it can be checked. Comments are skipped.
   local s=$1 n=${#1} i=0 j m win c c2 state=N w="" inw=0 hdword=0 hdpend="" hdpdash=0
-  local hddelim="" hddash=0 hdline=""
-  TOKENS=()
+  local hddelim="" hddash=0 hdline="" hdbody=""
+  TOKENS=(); HDBODIES=()
   while [ "$i" -lt "$n" ]; do
     win=${s:i:512}; m=${#win}; j=0
     while [ "$j" -lt "$m" ]; do
@@ -130,7 +132,11 @@ tokenize() {
         H)
           if [ "$c" = "$NL" ]; then
             if [ "$hddash" -eq 1 ]; then hdline=${hdline#"${hdline%%[!$TAB]*}"}; fi
-            [ "$hdline" = "$hddelim" ] && state=N
+            if [ "$hdline" = "$hddelim" ]; then
+              state=N; HDBODIES+=("$hdbody"); hdbody=""
+            else
+              hdbody="$hdbody$hdline$NL"
+            fi
             hdline=""
           else
             hdline="$hdline$c"
@@ -162,8 +168,15 @@ tokenize() {
         "$NL")
           endword; TOKENS+=("@SEP@")
           if [ -n "$hdpend" ]; then state=H; hddelim=$hdpend; hddash=$hdpdash; hdpend=""; hdline=""; fi ;;
-        ';'|'|'|'('|')'|'`')
+        ';'|'('|')'|'`')
           endword; TOKENS+=("@SEP@") ;;
+        '|')
+          endword
+          if [ "$c2" = '|' ]; then TOKENS+=("@SEP@"); j=$((j+1))
+          else
+            TOKENS+=("@PIPE@")
+            [ "$c2" = '&' ] && j=$((j+1))
+          fi ;;
         '&')
           if [ "$c2" = '>' ]; then
             endword; TOKENS+=("@REDIR@"); j=$((j+1))
@@ -177,9 +190,9 @@ tokenize() {
             j=$((j+1))
             if [ "$j" -lt "$m" ]; then c2=${win:j:1}; else c2=${s:$((i+j)):1}; fi
             if [ "$c2" = '<' ]; then
-              j=$((j+1)); endword; TOKENS+=("@REDIR@")
+              j=$((j+1)); endword; TOKENS+=("@HSTR@")
             else
-              endword; hdword=1; hdpdash=0
+              endword; TOKENS+=("@HDOC@"); hdword=1; hdpdash=0
               if [ "$c2" = '-' ]; then hdpdash=1; j=$((j+1)); fi
             fi
           else
@@ -211,6 +224,8 @@ tokenize() {
             if [ "$c3" = '(' ]; then w="$w$c"; inw=1
             else endword; TOKENS+=("@SEP@"); j=$((j+1))
             fi
+          elif [ "$c2" = "'" ] || [ "$c2" = '"' ]; then
+            inw=1   # ANSI-C or locale quoting: the quotes that follow make the word
           else
             w="$w$c"; inw=1
           fi ;;
@@ -221,6 +236,7 @@ tokenize() {
     i=$((i+j))
   done
   endword
+  if [ "$state" = H ]; then HDBODIES+=("$hdbody$hdline"); fi   # a document cut off by the end of input
 }
 
 endword() {
@@ -235,21 +251,37 @@ endword() {
 # ---------------------------------------------------------------- walking simple commands
 analyze_string() {
   # $1 = command text, $2 = depth. Splits it and hands each simple command to handle_simple.
-  local text=$1 depth=$2 t skip=0
-  local -a toks cmd
+  # A simple command's standard input, when the hook can see it (a here-document, a here-string,
+  # or the words of the command piped into it), goes to handle_simple in STDIN_TEXT, so that a
+  # shell reading its commands from standard input is checked like `bash -c`.
+  local text=$1 depth=$2 t skip=0 hstr=0 hdi=0 stdin="" piped="" k
+  local -a toks cmd bodies
   [ "$depth" -gt 4 ] && return 0
   tokenize "$text"
   toks=(${TOKENS[@]+"${TOKENS[@]}"})
+  bodies=(${HDBODIES[@]+"${HDBODIES[@]}"})
   cmd=()
   for t in ${toks[@]+"${toks[@]}"}; do
     if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+    if [ "$hstr" -eq 1 ]; then hstr=0; stdin=$t; continue; fi
     case "$t" in
-      @SEP@) [ "${#cmd[@]}" -gt 0 ] && handle_simple "$depth" "${cmd[@]}"; cmd=() ;;
+      @SEP@|@PIPE@)
+        [ -z "$stdin" ] && stdin=$piped
+        if [ "${#cmd[@]}" -gt 0 ]; then STDIN_TEXT=$stdin; handle_simple "$depth" "${cmd[@]}"; fi
+        piped=""
+        if [ "$t" = @PIPE@ ]; then
+          k=1
+          while [ "$k" -lt "${#cmd[@]}" ]; do piped="$piped${cmd[$k]}$NL"; k=$((k+1)); done
+        fi
+        cmd=(); stdin="" ;;
       @REDIR@) skip=1 ;;
+      @HSTR@) hstr=1 ;;
+      @HDOC@) stdin=${bodies[$hdi]:-}; hdi=$((hdi+1)) ;;
       *) cmd+=("$t") ;;
     esac
   done
-  [ "${#cmd[@]}" -gt 0 ] && handle_simple "$depth" "${cmd[@]}"
+  [ -z "$stdin" ] && stdin=$piped
+  if [ "${#cmd[@]}" -gt 0 ]; then STDIN_TEXT=$stdin; handle_simple "$depth" "${cmd[@]}"; fi
   return 0
 }
 
@@ -262,7 +294,8 @@ is_assignment() {
 
 handle_simple() {
   local depth=$1; shift
-  local base joined first
+  local base joined first stdin=$STDIN_TEXT
+  STDIN_TEXT=""
   ASSIGNMENTS=""
   while [ $# -gt 0 ]; do
     base=${1##*/}; base=${base%.exe}
@@ -286,7 +319,9 @@ handle_simple() {
         shift
         while [ $# -gt 0 ]; do
           case "$1" in
-            -u|-C|-S|--unset|--chdir) shift; [ $# -gt 0 ] && shift ;;
+            -S|--split-string) shift; joined="$*"; analyze_string "$joined" $((depth+1)); return 0 ;;
+            --split-string=*) joined="${1#*=}"; shift; joined="$joined $*"; analyze_string "$joined" $((depth+1)); return 0 ;;
+            -u|-C|--unset|--chdir) shift; [ $# -gt 0 ] && shift ;;
             --) shift; break ;;
             -*) shift ;;
             *) if is_assignment "$1"; then ASSIGNMENTS="$ASSIGNMENTS ${1%%=*}=${1#*=} "; shift; else break; fi ;;
@@ -329,6 +364,8 @@ handle_simple() {
             *) return 0 ;;
           esac
         done
+        # no -c and no script file: the shell reads its commands from standard input
+        [ -n "$stdin" ] && analyze_string "$stdin" $((depth+1))
         return 0 ;;
       eval)
         shift; joined="$*"; analyze_string "$joined" $((depth+1)); return 0 ;;
@@ -341,17 +378,61 @@ handle_simple() {
             *) shift; break ;;
           esac
         done
-        joined="$*"; [ -n "$joined" ] && analyze_string "$joined" $((depth+1)); return 0 ;;
+        joined="$*"
+        if [ -n "$joined" ]; then analyze_string "$joined" $((depth+1))
+        elif [ -n "$stdin" ]; then analyze_string "$stdin" $((depth+1))
+        fi
+        return 0 ;;
       cd|pushd)
         shift
         [ "${1:-}" = "--" ] && shift
         if [ $# -ge 1 ]; then first=$1; set_dir "$first"; fi
         return 0 ;;
       *)
+        joined=$ASSIGNMENTS
+        nested_shells "$depth" "$@"
+        ASSIGNMENTS=$joined
         check_migrate "$@"; return 0 ;;
     esac
   done
   return 0
+}
+
+nested_shells() {
+  # A shell started further along the command line with -c, as in `docker compose exec web
+  # sh -c "..."` or `kubectl exec pod -- bash -lc "..."`: check its command string too.
+  local depth=$1; shift
+  local base
+  while [ $# -gt 1 ]; do
+    base=${1##*/}; base=${base%.exe}; shift
+    case "$base" in
+      bash|sh|zsh|dash|ksh|ash)
+        case "$1" in
+          --*) ;;
+          -*c*) [ $# -gt 1 ] && analyze_string "$2" $((depth+1)) ;;
+        esac ;;
+    esac
+  done
+  return 0
+}
+
+count_positionals() {
+  # R = the number of positional words after the word $1 in the array w of check_migrate,
+  # skipping options and the values of the options that take one
+  local i=0 n=${#w[@]} found=0 cnt=0
+  while [ "$i" -lt "$n" ]; do
+    if [ "$found" -eq 0 ]; then
+      [ "${w[$i]}" = "$1" ] && found=1
+    else
+      case "${w[$i]}" in
+        --database|--settings|--pythonpath|--verbosity|-v) i=$((i+1)) ;;
+        -*) ;;
+        *) cnt=$((cnt+1)) ;;
+      esac
+    fi
+    i=$((i+1))
+  done
+  R=$cnt
 }
 
 # ---------------------------------------------------------------- paths
@@ -404,6 +485,8 @@ check_migrate() {
         tool=$base; break ;;
       migrate)
         [ "$i" -eq 0 ] && { tool=$base; break; } ;;
+      django)
+        if [ "$i" -gt 0 ] && [ "${w[$((i-1))]}" = "-m" ]; then tool=django-admin; break; fi ;;
     esac
     i=$((i+1))
   done
@@ -440,16 +523,28 @@ check_migrate() {
       case "$rest_words" in
         *' flush '*|*' reset_db '*|*' sqlflush '*) never "manage.py flush" "deletes all data from the database" ;;
         *' migrate '*' zero '*) never "manage.py migrate <app> zero" "unapplies every migration of the app, dropping its tables" ;;
-        *' migrate '*) gate "manage.py migrate" ;;
+        *' migrate '*)
+          count_positionals migrate
+          if [ "$R" -ge 2 ]; then
+            never "manage.py migrate <app> <migration>" "can unapply the app's later migrations, running reverse operations that were not reviewed"
+          fi
+          gate "manage.py migrate" ;;
       esac ;;
     rails|rake)
       case "$rest_words" in
-        *' db:drop'*|*' db:reset'*|*' db:schema:load'*|*' db:structure:load'*|*' db:purge'*|*' db:truncate_all'*|*' db:seed:replant'*)
-          never "rails db:drop/reset/schema:load" "destroys the database or every row in it" ;;
+        *' db:drop'*|*' db:reset'*|*' db:migrate:reset'*|*' db:setup'*|*' db:schema:load'*|*' db:structure:load'*|*' db:purge'*|*' db:truncate_all'*|*' db:seed:replant'*)
+          never "rails db:drop/reset/setup/schema:load" "destroys the database or every row in it" ;;
         *' db:migrate:status'*|*' db:version'*) ;;
         *' db:rollback'*|*' db:migrate:down'*|*' db:migrate:redo'*)
           never "rails db:rollback" "runs down migrations that were not reviewed" ;;
-        *' db:migrate'*|*' db:prepare'*) gate "rails db:migrate" ;;
+        *' db:migrate '*' version='*|*' version='*' db:migrate '*)
+          never "rails db:migrate VERSION=" "migrates to that version, running down migrations that were not reviewed when it is older than the current one" ;;
+        *' db:migrate'*|*' db:prepare'*)
+          case "$ASSIGNMENTS$rest_words" in
+            *' VERSION='*' db:migrate '*)
+              never "rails db:migrate VERSION=" "migrates to that version, running down migrations that were not reviewed when it is older than the current one" ;;
+          esac
+          gate "rails db:migrate" ;;
       esac ;;
     prisma)
       case "$rest_words" in
@@ -461,18 +556,19 @@ check_migrate() {
       case "$rest_words" in
         *' clean'*) never "flyway clean" "drops every object in the configured schemas" ;;
         *' undo'*) never "flyway undo" "runs undo migrations that were not reviewed" ;;
+        *' -cleanonvalidationerror=true'*) never "flyway migrate -cleanOnValidationError=true" "drops every object in the schemas when validation fails" ;;
         *' migrate'*) gate "flyway migrate" ;;
       esac ;;
     liquibase)
       case "$rest_words" in
         *' drop-all'*|*' dropall'*) never "liquibase drop-all" "drops every object in the database" ;;
-        *' rollback'*) never "liquibase rollback" "runs rollback changes that were not reviewed" ;;
+        *' rollback'*|*' update-testing-rollback'*|*' updatetestingrollback'*) never "liquibase rollback" "runs rollback changes that were not reviewed" ;;
         *' update'*) gate "liquibase update" ;;
       esac ;;
     migrate)
       case "$rest_words" in
         *' drop '*|*' drop') never "migrate drop" "drops everything in the database" ;;
-        *' down '*|*' down'|*' force '*) never "migrate down/force" "runs down migrations or overrides the recorded version" ;;
+        *' down '*|*' down'|*' force '*|*' goto '*) never "migrate down/force/goto" "runs down migrations or overrides the recorded version" ;;
         *' up '*|*' up') gate "migrate up" ;;
       esac ;;
     goose)
@@ -512,18 +608,19 @@ check_migrate() {
       case "$rest_words" in
         *' database reset'*|*' database drop'*) never "diesel database reset" "drops the database" ;;
         *' migration revert'*|*' migration redo'*) never "diesel migration revert" "runs down migrations that were not reviewed" ;;
-        *' migration run'*) gate "diesel migration run" ;;
+        *' migration run'*|*' setup'*|*' database setup'*) gate "diesel migration run" ;;
       esac ;;
     sqlx)
       case "$rest_words" in
         *' database drop'*|*' database reset'*) never "sqlx database drop" "drops the database" ;;
         *' migrate revert'*) never "sqlx migrate revert" "runs down migrations that were not reviewed" ;;
-        *' migrate run'*) gate "sqlx migrate run" ;;
+        *' migrate run'*|*' database setup'*) gate "sqlx migrate run" ;;
       esac ;;
     atlas)
       case "$rest_words" in
         *' schema clean'*) never "atlas schema clean" "drops every object in the schema" ;;
         *' schema apply'*' --auto-approve'*) never "atlas schema apply --auto-approve" "applies a schema diff, which can drop tables or columns, without showing it first" ;;
+        *' migrate down'*) never "atlas migrate down" "reverts applied migrations" ;;
         *' migrate apply'*) gate "atlas migrate apply" ;;
       esac ;;
   esac
@@ -685,6 +782,6 @@ on_exit() {
 trap on_exit EXIT
 
 json_string cwd; norm_path "$R"; CUR_DIR=${R:-.}
-ASSIGNMENTS=""
+ASSIGNMENTS=""; STDIN_TEXT=""
 analyze_string "$CMD" 0
 no_objection
