@@ -14,6 +14,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.9", "3.13"]
+        exclude:
+          - os: ubuntu-latest
+            python: "3.9"   # no longer offered on the Ubuntu runner image
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
